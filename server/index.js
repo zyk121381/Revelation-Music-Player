@@ -102,7 +102,7 @@ function getSession(req, res, createIfMissing = false) {
   }
   if (!createIfMissing) return null;
   const newSid = crypto.randomBytes(32).toString('hex');
-  const session = { sid: newSid, level1: false, level2: false, exp: Date.now() + SESSION_TTL };
+  const session = { sid: newSid, level1: false, level2: false, exp: Date.now() + SESSION_TTL, mediaExp: Date.now() + SESSION_TTL };
   sessions.set(newSid, session);
   const attrs = [`rm_sid=${newSid}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=43200'];
   if (COOKIE_SECURE) attrs.push('Secure');
@@ -260,7 +260,9 @@ const server = http.createServer(async (req, res) => {
   try {
     if (pathname === '/api/songs' && req.method === 'GET') {
       const session = getSession(req, res, true);
-      const exp = Date.now() + MEDIA_TTL;
+      // 媒体令牌有效期与会话一致，整个会话内同一首歌的代理地址保持不变，
+      // 解锁/重新锁定隐藏歌曲时不会因链接变化导致正在播放的歌曲被重载。
+      const exp = session.mediaExp || session.exp;
       const songs = rawSongs.map((song, index) => ({ song, index }))
         .filter(({ song }) => session.level1 || !isHidden(song))
         .map(({ song, index }) => toClientSong(song, index, session.sid, exp));
