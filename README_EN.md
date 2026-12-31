@@ -43,7 +43,9 @@ A modern, responsive music player built with React and Tailwind CSS, featuring p
 1. Install dependencies: `npm install`
 2. In the `vite.config.ts` file, configure the domain name of the deployed website within the `allowedHosts` field, and modify the port as needed (Note: the port opened when deploying the website on the server must match the port configured in `vite.config.ts`).
 3. Complete the "Security Configuration" and "Song Operations" sections below as needed.
-4. Run the application: `npm run dev`
+4. Build and run the production bundle: `npm run build && npm run preview` (or serve the `dist/` directory directly with a static web server such as Nginx / OpenResty).
+
+> `npm run dev` is for local development only: it injects the Vite HMR WebSocket, which forces a full page reload whenever the connection drops on mobile networks. Do not use it for public deployment.
 
 ### Song Operations
 
