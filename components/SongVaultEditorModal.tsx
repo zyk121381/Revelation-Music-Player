@@ -1,6 +1,5 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X, Copy, Check, FileDown, ShieldCheck, RefreshCw, KeyRound, Lock, Eye, EyeOff, ShieldAlert } from 'lucide-react';
-import { LEVEL_2_PASSWORD_HASH, verifyPasswordHash } from '../security';
 
 interface SongVaultEditorModalProps {
   isOpen: boolean;
@@ -55,27 +54,29 @@ export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
 
     setIsVerifying(true);
     try {
-      const isValid = await verifyPasswordHash(secPassword, LEVEL_2_PASSWORD_HASH);
-      if (isValid) {
-        const authRes = await fetch('/api/auth', {
-          method: 'POST',
-          credentials: 'same-origin',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ level: 2, password: secPassword }),
-        });
-        if (!authRes.ok) throw new Error('服务端二级验证失败');
-        const vaultRes = await fetch('/api/vault', { credentials: 'same-origin' });
-        if (!vaultRes.ok) throw new Error('读取服务端曲库失败');
-        const vaultData = await vaultRes.json();
-        setJsonText(JSON.stringify(vaultData.songs || [], null, 2));
-        setIsAuthorized(true);
-        setSecPassword('');
-        setSecErrorMessage('');
-      } else {
-        setSecErrorMessage('二级密码错误，请重新输入');
+      const authRes = await fetch('/api/auth', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ level: 2, password: secPassword }),
+      });
+      if (authRes.status === 429) {
+        setSecErrorMessage('尝试次数过多，请 5 分钟后再试');
+        return;
       }
+      if (!authRes.ok) {
+        setSecErrorMessage('二级密码错误，请重新输入');
+        return;
+      }
+      const vaultRes = await fetch('/api/vault', { credentials: 'same-origin' });
+      if (!vaultRes.ok) throw new Error('读取服务端曲库失败');
+      const vaultData = await vaultRes.json();
+      setJsonText(JSON.stringify(vaultData.songs || [], null, 2));
+      setIsAuthorized(true);
+      setSecPassword('');
+      setSecErrorMessage('');
     } catch {
-      setSecErrorMessage('核验出错，请稍后重试');
+      setSecErrorMessage('连接服务端失败，请稍后重试');
     } finally {
       setIsVerifying(false);
     }

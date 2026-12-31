@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { safeEqualHex, verifyPassword, generateScryptHash } from './passwordHash.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -48,6 +49,12 @@ const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toSt
 if (!VAULT_SALT) {
   console.error('[startup] 缺少必需环境变量 VAULT_SALT，请在 /.env 或项目 .env 中配置后再启动。');
   process.exit(1);
+}
+for (const key of ['LEVEL_1_PASSWORD_HASH', 'LEVEL_2_PASSWORD_HASH']) {
+  if (!process.env[key]) {
+    console.error(`[startup] 缺少必需环境变量 ${key}，请在 1Panel 环境变量或 /.env 中配置后再启动。`);
+    process.exit(1);
+  }
 }
 
 let rawSongs = [];
@@ -110,12 +117,6 @@ function getSession(req, res, createIfMissing = false) {
   return session;
 }
 
-function safeEqualHex(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
-  try { return crypto.timingSafeEqual(Buffer.from(a, 'hex'), Buffer.from(b, 'hex')); }
-  catch { return false; }
-}
-
 function isMediaRequestAllowed(req, kind) {
   const dest = req.headers['sec-fetch-dest'];
   let sameOrigin = false;
@@ -130,16 +131,6 @@ function isMediaRequestAllowed(req, kind) {
   }
   // Safari 等不发送 Sec-Fetch-* 的浏览器：音频要求 Range，并要求同源 Referer
   return sameOrigin && (kind !== 'audio' || !!req.headers['range']);
-}
-
-function verifyPassword(password, storedHash) {
-  if (typeof password !== 'string' || !storedHash) return false;
-  if (storedHash.startsWith('$scrypt$')) {
-    const [, , salt, hex] = storedHash.split('$');
-    if (!salt || !hex) return false;
-    return safeEqualHex(crypto.scryptSync(password, salt, 64).toString('hex'), hex);
-  }
-  return safeEqualHex(crypto.createHash('sha256').update(password, 'utf8').digest('hex'), storedHash.toLowerCase());
 }
 
 function rateLimited(key) {
@@ -291,6 +282,18 @@ const server = http.createServer(async (req, res) => {
       if (level === 2) { session.level2 = true; session.level1 = true; }
       else session.level1 = true;
       return sendJson(res, 200, { ok: true, level1: session.level1, level2: session.level2 });
+    }
+
+    // 二级管理员可在服务端直接生成规范 scrypt 哈希，无需依赖外部网站
+    if (pathname === '/api/auth/hash' && req.method === 'POST') {
+      const session = getSession(req, res, false);
+      if (!session?.level2) return sendJson(res, 401, { error: 'level 2 required' });
+      const ip = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim() || req.socket.remoteAddress || 'unknown';
+      if (rateLimited(`hash:${ip}`)) return sendJson(res, 429, { error: 'too many attempts' });
+      const body = await readJsonBody(req, 4096);
+      const password = String(body.password || '');
+      if (!password || password.length > 256) return sendJson(res, 400, { error: 'invalid password' });
+      return sendJson(res, 200, { hash: generateScryptHash(password) });
     }
 
     if (pathname === '/api/vault' && req.method === 'GET') {
