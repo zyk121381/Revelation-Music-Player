@@ -43,7 +43,9 @@
 1. 安装依赖项：`npm install`
 2. 在 `vite.config.ts` 文件中 `allowedHosts` 的中配置部署网站的域名，并按需修改端口（注意：服务器部署网站时开放的端口必须与 `vite.config.ts` 中配置的端口一致）
 3. 按需完成「安全配置」与「歌曲操作」（详见下方两节）
-4. 运行应用程序：`npm run dev`
+4. 构建并运行生产版本：`npm run build && npm run preview`（也可将 `dist/` 目录直接交给 Nginx / OpenResty 等静态服务器托管）。
+
+> `npm run dev` 仅用于本地开发：它会注入 Vite HMR WebSocket，移动端网络波动或长连接被断开时会自动触发整页刷新，请勿直接用于公开部署。
 
 ### 歌曲操作
 
