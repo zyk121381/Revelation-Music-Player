@@ -126,9 +126,12 @@ const App: React.FC = () => {
     return isUnlocked ? playlist : playlist.filter(song => !isSongHidden(song));
   }, [playlist, isUnlocked]);
 
+  const [serverHiddenCount, setServerHiddenCount] = useState<number>(0);
   const hiddenSongsCount = useMemo(() => {
-    return playlist.filter(song => isSongHidden(song)).length;
-  }, [playlist]);
+    // 未解锁时服务端只下发可见歌曲，隐藏数量取自 /api/songs 的 hiddenCount；
+    // 解锁后服务端返回全部歌曲，从列表中统计。
+    return Math.max(serverHiddenCount, playlist.filter(song => isSongHidden(song)).length);
+  }, [playlist, serverHiddenCount]);
 
   // 从服务端曲库接口加载歌曲（真实音频/歌词地址不进入前端源码与构建产物）
   const applyServerSongs = useCallback((songs: Song[], unlocked: boolean) => {
@@ -166,9 +169,13 @@ const App: React.FC = () => {
       const res = await fetch('/api/songs', { credentials: 'same-origin' });
       if (!res.ok) throw new Error('failed to load songs');
       const data = await res.json();
-      applyServerSongs(Array.isArray(data.songs) ? data.songs : [], expectedUnlocked ?? !!data.level1);
+      const songs = Array.isArray(data.songs) ? data.songs : [];
+      setServerHiddenCount(Number(data.hiddenCount) || 0);
+      applyServerSongs(songs, expectedUnlocked ?? !!data.level1);
+      return songs;
     } catch (err) {
       console.error('加载曲库失败', err);
+      return [];
     }
   }, [applyServerSongs]);
 
@@ -193,35 +200,41 @@ const App: React.FC = () => {
       setIsPasswordModalOpen(true);
       return;
     }
-    await refreshSongs(true);
-    // 解锁后所有歌曲可见，重新定位当前歌曲的索引，避免歌曲跳变
+    const newSongs = await refreshSongs(true);
+    // 解锁后列表插入隐藏歌曲，按代理地址/歌名重新定位当前歌曲，避免索引错位
     if (currentPlayingSong) {
-      const newIdx = playlist.findIndex(s => s.name === currentPlayingSong.name && s.url === currentPlayingSong.url);
+      const newIdx = newSongs.findIndex(s =>
+        (currentPlayingSong.url && s.url === currentPlayingSong.url) ||
+        (s.name === currentPlayingSong.name && s.artist === currentPlayingSong.artist)
+      );
       if (newIdx !== -1) {
         setCurrentSongIndex(newIdx);
       }
     }
   };
 
-  const handleToggleLock = () => {
+  const handleToggleLock = async () => {
     const currentPlayingSong = visiblePlaylist[currentSongIndex];
     setIsUnlocked(false);
     setIsVaultEditorOpen(false);
-    void fetch('/api/auth', {
-      method: 'POST',
-      credentials: 'same-origin',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action: 'logout' }),
-    }).then(() => refreshSongs(false)).catch(() => {});
     try {
+      await fetch('/api/auth', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'logout' }),
+      });
       localStorage.removeItem('revelation_unlocked');
       sessionStorage.removeItem('revelation_unlocked');
     } catch (e) {
       console.warn(e);
     }
-    const newVisible = playlist.filter(s => !isSongHidden(s));
+    const newSongs = await refreshSongs(false);
     if (currentPlayingSong) {
-      const newIdx = newVisible.findIndex(s => s.name === currentPlayingSong.name && s.url === currentPlayingSong.url);
+      const newIdx = newSongs.findIndex(s =>
+        (currentPlayingSong.url && s.url === currentPlayingSong.url) ||
+        (s.name === currentPlayingSong.name && s.artist === currentPlayingSong.artist)
+      );
       if (newIdx !== -1) {
         setCurrentSongIndex(newIdx);
       } else {
