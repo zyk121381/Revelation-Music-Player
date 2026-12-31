@@ -22,6 +22,7 @@ import {
   Shuffle, 
   Play, 
   Pause, 
+  Loader2,
   SkipBack, 
   SkipForward, 
   ChevronDown, 
@@ -54,6 +55,7 @@ const App: React.FC = () => {
 
   const [currentSongIndex, setCurrentSongIndex] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
+  const [isBuffering, setIsBuffering] = useState<boolean>(false);
   const [showAutoPlayAlert, setShowAutoPlayAlert] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
     const hasCustomSong = !!(params.get('name') && (params.get('audio') || params.get('url')));
@@ -387,6 +389,7 @@ const App: React.FC = () => {
       if (isPlaying) {
         audioRef.current.pause();
         setIsPlaying(false);
+        setIsBuffering(false);
       } else {
         audioRef.current.volume = volume;
         audioRef.current.play().catch(e => console.warn("Play failed:", e));
@@ -452,6 +455,7 @@ const App: React.FC = () => {
     // 真正切换到另一首新歌曲时，才重置时间和时长
     setCurrentTime(0);
     setDuration(0);
+    setIsBuffering(isPlaying);
 
     if (audioRef.current) {
       audioRef.current.src = currentSong.url;
@@ -490,6 +494,7 @@ const App: React.FC = () => {
   // 若以 CORS(anonymous) 方式加载失败（浏览器跨源策略或私有网络访问策略拦截），
   // 则降级为普通无 CORS 加载并重新载入当前歌曲，优先保证能正常播放
   const handleAudioError = useCallback(() => {
+    setIsBuffering(false);
     if (audioCrossOrigin === 'anonymous') {
       console.warn("音频跨域加载被拦截（CORS / 私有网络访问策略），已降级为普通加载，音频频谱将不可用");
       setVisualizerEnabled(false);
@@ -507,6 +512,7 @@ const App: React.FC = () => {
     }
     if (!audioRef.current || !currentSong.url) return;
 
+    setIsBuffering(isPlaying);
     audioRef.current.src = currentSong.url;
     audioRef.current.volume = volume;
     audioRef.current.load();
@@ -1078,6 +1084,7 @@ const App: React.FC = () => {
                  <div className="flex flex-1 justify-center">
                     <PlayerControls 
                         isPlaying={isPlaying} 
+                        isBuffering={isPlaying && isBuffering}
                         onPlayPause={handlePlayPause} 
                         onNext={handleNext} 
                         onPrev={handlePrev}
@@ -1212,21 +1219,29 @@ const App: React.FC = () => {
                      <SkipBack size={26} fill="currentColor" />
                  </button>
 
-                 {/* 3. 播放 / 暂停 */}
-                 <button 
-                     onClick={handlePlayPause}
-                     className="bg-white text-black rounded-full p-4 hover:scale-105 transition-transform active:scale-95 shadow-xl mx-1"
-                     style={{ 
-                       boxShadow: isPlaying ? `0 0 24px ${ambientPalette.glowColor}` : '0 10px 25px rgba(255,255,255,0.15)' 
-                     }}
-                     title={isPlaying ? "暂停" : "播放"}
-                 >
-                     {isPlaying ? (
-                         <Pause size={28} fill="currentColor" />
-                     ) : (
-                         <Play size={28} fill="currentColor" className="ml-1" />
-                     )}
-                 </button>
+                  {/* 3. 播放 / 暂停 */}
+                  <div className="relative mx-1 flex items-center justify-center">
+                      {isPlaying && isBuffering && (
+                          <div className="absolute bottom-full mb-2 left-1/2 -translate-x-1/2 flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-black/75 border border-white/15 text-[11px] text-white/90 whitespace-nowrap pointer-events-none shadow-lg">
+                              <Loader2 size={12} className="animate-spin" style={{ color: ambientPalette.themeColor }} />
+                              <span>缓冲中…</span>
+                          </div>
+                      )}
+                      <button 
+                          onClick={handlePlayPause}
+                          className="bg-white text-black rounded-full p-4 hover:scale-105 transition-transform active:scale-95 shadow-xl"
+                          style={{ 
+                            boxShadow: isPlaying ? `0 0 24px ${ambientPalette.glowColor}` : '0 10px 25px rgba(255,255,255,0.15)' 
+                          }}
+                          title={isPlaying ? "暂停" : "播放"}
+                      >
+                          {isPlaying ? (
+                              <Pause size={28} fill="currentColor" />
+                          ) : (
+                              <Play size={28} fill="currentColor" className="ml-1" />
+                          )}
+                      </button>
+                  </div>
 
                  {/* 4. 下一首 */}
                  <button 
@@ -1333,6 +1348,13 @@ const App: React.FC = () => {
         onLoadedMetadata={handleLoadedMetadata}
         onEnded={handleSongEnd}
         onError={handleAudioError}
+        onLoadStart={() => setIsBuffering(true)}
+        onWaiting={() => setIsBuffering(true)}
+        onStalled={() => setIsBuffering(true)}
+        onPlaying={() => setIsBuffering(false)}
+        onCanPlay={() => setIsBuffering(false)}
+        onSeeked={() => setIsBuffering(false)}
+        onPause={() => setIsBuffering(false)}
       />
     </div>
   );
