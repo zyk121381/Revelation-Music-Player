@@ -183,33 +183,22 @@ const App: React.FC = () => {
     void refreshSongs();
   }, [refreshSongs]);
 
-  const handleUnlockSuccess = async (password: string) => {
+  const handleUnlockSuccess = async () => {
     const currentPlayingSong = visiblePlaylist[currentSongIndex];
     try {
-      const authRes = await fetch('/api/auth', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ level: 1, password }),
-      });
-      if (!authRes.ok) {
-        setIsPasswordModalOpen(true);
-        return;
+      const newSongs = await refreshSongs(true);
+      // 解锁后列表插入隐藏歌曲，按代理地址/歌名重新定位当前歌曲，避免索引错位
+      if (currentPlayingSong) {
+        const newIdx = newSongs.findIndex(s =>
+          (currentPlayingSong.url && s.url === currentPlayingSong.url) ||
+          (s.name === currentPlayingSong.name && s.artist === currentPlayingSong.artist)
+        );
+        if (newIdx !== -1) {
+          setCurrentSongIndex(newIdx);
+        }
       }
-    } catch {
-      setIsPasswordModalOpen(true);
-      return;
-    }
-    const newSongs = await refreshSongs(true);
-    // 解锁后列表插入隐藏歌曲，按代理地址/歌名重新定位当前歌曲，避免索引错位
-    if (currentPlayingSong) {
-      const newIdx = newSongs.findIndex(s =>
-        (currentPlayingSong.url && s.url === currentPlayingSong.url) ||
-        (s.name === currentPlayingSong.name && s.artist === currentPlayingSong.artist)
-      );
-      if (newIdx !== -1) {
-        setCurrentSongIndex(newIdx);
-      }
+    } catch (e) {
+      console.warn(e);
     }
   };
 

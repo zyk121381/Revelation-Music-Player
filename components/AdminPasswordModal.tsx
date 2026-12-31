@@ -1,11 +1,10 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Lock, Unlock, Eye, EyeOff, X, ShieldAlert } from 'lucide-react';
-import { LEVEL_1_PASSWORD_HASH, verifyPasswordHash } from '../security';
 
 interface AdminPasswordModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccessUnlock: (password: string) => void;
+  onSuccessUnlock: () => void;
 }
 
 export const AdminPasswordModal: React.FC<AdminPasswordModalProps> = ({
@@ -42,15 +41,22 @@ export const AdminPasswordModal: React.FC<AdminPasswordModalProps> = ({
     setIsVerifying(true);
 
     try {
-      const isValid = await verifyPasswordHash(inputPassword, LEVEL_1_PASSWORD_HASH);
-      if (isValid) {
-        onSuccessUnlock(inputPassword);
+      const res = await fetch('/api/auth', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ level: 1, password: inputPassword }),
+      });
+      if (res.ok) {
+        onSuccessUnlock();
         onClose();
+      } else if (res.status === 429) {
+        setErrorMessage('尝试次数过多，请 5 分钟后再试');
       } else {
         setErrorMessage('密码错误，请重新输入');
       }
     } catch {
-      setErrorMessage('校验出错，请重试');
+      setErrorMessage('连接服务端失败，请重试');
     } finally {
       setIsVerifying(false);
     }
