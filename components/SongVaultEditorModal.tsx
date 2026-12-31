@@ -337,7 +337,7 @@ export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
 
             <button
               type="button"
-              onClick={handleGenerateAndCopyCipher}
+              onClick={handleSaveToServer}
               className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-400 hover:to-emerald-500 text-black shadow-lg shadow-green-500/20 transition-all active:scale-95 ml-auto"
             >
               <ShieldCheck size={15} />
