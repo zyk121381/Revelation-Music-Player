@@ -37,6 +37,16 @@ const ENABLE_AMBIENT_LIGHTING = true;
 // 曲库尚未从服务端返回时的占位歌曲，避免首屏 currentSong 为 undefined
 const EMPTY_SONG: Song = { name: '', artist: '', url: '', cover: '', lrc: '' };
 
+// 按歌曲身份（代理地址优先，其次歌名+歌手）在新列表中定位当前歌曲
+const findSongIndex = (list: Song[], target?: Song): number => {
+  if (!target) return 0;
+  const idx = list.findIndex(s =>
+    (target.url && s.url === target.url) ||
+    (s.name === target.name && s.artist === target.artist)
+  );
+  return idx !== -1 ? idx : 0;
+};
+
 // 主应用组件
 const App: React.FC = () => {
   // 状态
@@ -134,7 +144,7 @@ const App: React.FC = () => {
   }, [playlist, serverHiddenCount]);
 
   // 从服务端曲库接口加载歌曲（真实音频/歌词地址不进入前端源码与构建产物）
-  const applyServerSongs = useCallback((songs: Song[], unlocked: boolean) => {
+  const applyServerSongs = useCallback((songs: Song[], unlocked: boolean, keepPlayingSong?: Song) => {
     const params = new URLSearchParams(window.location.search);
     const name = params.get('name');
     const url = params.get('audio') || params.get('url');
@@ -161,17 +171,23 @@ const App: React.FC = () => {
       }
     }
     setPlaylist(list);
+    // 列表、解锁状态和当前索引必须在同一次渲染中一起更新，
+    // 否则中间态会先按旧索引取到另一首歌并触发音频重新加载
+    const visibleList = unlocked ? list : list.filter(song => !isSongHidden(song));
+    if (keepPlayingSong) {
+      setCurrentSongIndex(findSongIndex(visibleList, keepPlayingSong));
+    }
     setIsUnlocked(unlocked);
   }, []);
 
-  const refreshSongs = useCallback(async (expectedUnlocked?: boolean) => {
+  const refreshSongs = useCallback(async (expectedUnlocked?: boolean, keepPlayingSong?: Song) => {
     try {
       const res = await fetch('/api/songs', { credentials: 'same-origin' });
       if (!res.ok) throw new Error('failed to load songs');
       const data = await res.json();
       const songs = Array.isArray(data.songs) ? data.songs : [];
       setServerHiddenCount(Number(data.hiddenCount) || 0);
-      applyServerSongs(songs, expectedUnlocked ?? !!data.level1);
+      applyServerSongs(songs, expectedUnlocked ?? !!data.level1, keepPlayingSong);
       return songs;
     } catch (err) {
       console.error('加载曲库失败', err);
@@ -184,27 +200,17 @@ const App: React.FC = () => {
   }, [refreshSongs]);
 
   const handleUnlockSuccess = async () => {
-    const currentPlayingSong = visiblePlaylist[currentSongIndex];
+    const currentPlayingSong = currentSong;
     try {
-      const newSongs = await refreshSongs(true);
-      // 解锁后列表插入隐藏歌曲，按代理地址/歌名重新定位当前歌曲，避免索引错位
-      if (currentPlayingSong) {
-        const newIdx = newSongs.findIndex(s =>
-          (currentPlayingSong.url && s.url === currentPlayingSong.url) ||
-          (s.name === currentPlayingSong.name && s.artist === currentPlayingSong.artist)
-        );
-        if (newIdx !== -1) {
-          setCurrentSongIndex(newIdx);
-        }
-      }
+      // 与解锁后的完整列表、索引原子更新，避免中间态切歌
+      await refreshSongs(true, currentPlayingSong);
     } catch (e) {
       console.warn(e);
     }
   };
 
   const handleToggleLock = async () => {
-    const currentPlayingSong = visiblePlaylist[currentSongIndex];
-    setIsUnlocked(false);
+    const currentPlayingSong = currentSong;
     setIsVaultEditorOpen(false);
     try {
       await fetch('/api/auth', {
@@ -218,19 +224,8 @@ const App: React.FC = () => {
     } catch (e) {
       console.warn(e);
     }
-    const newSongs = await refreshSongs(false);
-    if (currentPlayingSong) {
-      const newIdx = newSongs.findIndex(s =>
-        (currentPlayingSong.url && s.url === currentPlayingSong.url) ||
-        (s.name === currentPlayingSong.name && s.artist === currentPlayingSong.artist)
-      );
-      if (newIdx !== -1) {
-        setCurrentSongIndex(newIdx);
-      } else {
-        // 当前播放的是被隐藏歌曲，退回到可见列表的第 0 首
-        setCurrentSongIndex(0);
-      }
-    }
+    // 与锁定后的可见列表、索引原子更新，避免中途先显示别的歌曲再切回并从头播放
+    await refreshSongs(false, currentPlayingSong);
   };
 
   // 移动端手势滑动处理 (左滑进入完整歌词，右滑返回黑胶封面)

@@ -268,11 +268,10 @@ const server = http.createServer(async (req, res) => {
       if (rateLimited(`auth:${ip}`)) return sendJson(res, 429, { error: 'too many attempts' });
       const body = await readJsonBody(req, 4096);
       if (body.action === 'logout') {
-        const sid = getCookies(req).rm_sid;
-        if (sid) sessions.delete(sid);
-        const attrs = ['rm_sid=', 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
-        if (COOKIE_SECURE) attrs.push('Secure');
-        res.setHeader('Set-Cookie', attrs.join('; '));
+        // 仅清除解锁权限，保留同一会话与媒体令牌有效期：重新锁定隐藏歌曲时
+        // 可见歌曲的代理地址不变，不会导致正在播放的音频被重新加载。
+        const session = getSession(req, res, false);
+        if (session) { session.level1 = false; session.level2 = false; }
         return sendJson(res, 200, { ok: true, level1: false, level2: false });
       }
       const level = Number(body.level);
