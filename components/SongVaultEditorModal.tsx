@@ -1,19 +1,17 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { X, Copy, Check, FileDown, ShieldCheck, RefreshCw, KeyRound, Lock, Eye, EyeOff, ShieldAlert } from 'lucide-react';
-import { Song } from '../types';
-import { encodeSongVault } from '../songVault';
 import { LEVEL_2_PASSWORD_HASH, verifyPasswordHash } from '../security';
 
 interface SongVaultEditorModalProps {
   isOpen: boolean;
   onClose: () => void;
-  songs: Song[];
+  onSaved?: () => void;
 }
 
 export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
   isOpen,
   onClose,
-  songs,
+  onSaved,
 }) => {
   // 二级权限验证状态 (每次打开必须核验二级密码)
   const [isAuthorized, setIsAuthorized] = useState<boolean>(false);
@@ -25,7 +23,6 @@ export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
 
   // 编辑器状态
   const [jsonText, setJsonText] = useState('');
-  const [copiedCipher, setCopiedCipher] = useState(false);
   const [copiedRaw, setCopiedRaw] = useState(false);
   const [errorMessage, setErrorMessage] = useState('');
   const [successInfo, setSuccessInfo] = useState('');
@@ -36,14 +33,13 @@ export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
       setSecPassword('');
       setSecErrorMessage('');
       setIsVerifying(false);
-      setCopiedCipher(false);
       setCopiedRaw(false);
       setErrorMessage('');
       setSuccessInfo('');
-      setJsonText(JSON.stringify(songs, null, 2));
+      setJsonText('');
       setTimeout(() => secInputRef.current?.focus(), 150);
     }
-  }, [isOpen, songs]);
+  }, [isOpen]);
 
   if (!isOpen) return null;
 
@@ -61,6 +57,17 @@ export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
     try {
       const isValid = await verifyPasswordHash(secPassword, LEVEL_2_PASSWORD_HASH);
       if (isValid) {
+        const authRes = await fetch('/api/auth', {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ level: 2, password: secPassword }),
+        });
+        if (!authRes.ok) throw new Error('服务端二级验证失败');
+        const vaultRes = await fetch('/api/vault', { credentials: 'same-origin' });
+        if (!vaultRes.ok) throw new Error('读取服务端曲库失败');
+        const vaultData = await vaultRes.json();
+        setJsonText(JSON.stringify(vaultData.songs || [], null, 2));
         setIsAuthorized(true);
         setSecPassword('');
         setSecErrorMessage('');
@@ -85,8 +92,8 @@ export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
     }
   };
 
-  // 生成最新加密密文并复制
-  const handleGenerateAndCopyCipher = async () => {
+  // 保存明文曲库到服务端（前端不接触真实音频直链）
+  const handleSaveToServer = async () => {
     setErrorMessage('');
     setSuccessInfo('');
     try {
@@ -94,13 +101,20 @@ export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
       if (!Array.isArray(parsed)) {
         throw new Error('歌曲数据必须是一个数组 []');
       }
-      const cipher = encodeSongVault(parsed);
-      await navigator.clipboard.writeText(cipher);
-      setCopiedCipher(true);
-      setSuccessInfo(`已生成 ${parsed.length} 首歌曲的加密密文并复制到剪贴板！可直接粘贴回 constants.ts`);
-      setTimeout(() => setCopiedCipher(false), 3000);
+      const res = await fetch('/api/vault', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ songs: parsed }),
+      });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        throw new Error(err.error || '保存失败');
+      }
+      onSaved?.();
+      setSuccessInfo(`已保存 ${parsed.length} 首歌曲到服务端曲库，页面曲库已刷新。`);
     } catch (err: any) {
-      setErrorMessage('生成失败：' + err.message);
+      setErrorMessage('保存失败：' + err.message);
     }
   };
 
@@ -222,13 +236,13 @@ export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
               </div>
               <div>
                 <h3 className="text-base font-bold text-white flex items-center gap-2">
-                  <span>曲库明文维护与加密助手</span>
+                  <span>曲库明文维护助手</span>
                   <span className="text-xs font-normal px-2 py-0.5 rounded-full bg-green-500/10 text-green-400 border border-green-500/20">
                     二级权限已验证
                   </span>
                 </h3>
                 <p className="text-xs text-gray-400 mt-0.5">
-                  在此查看、批量修改明文歌曲信息，修改后可一键重新加密
+                   在此查看、批量修改明文歌曲信息，修改后保存到服务端曲库
                 </p>
               </div>
             </div>
@@ -325,8 +339,8 @@ export const SongVaultEditorModal: React.FC<SongVaultEditorModalProps> = ({
               onClick={handleGenerateAndCopyCipher}
               className="flex items-center gap-2 px-4 py-2 rounded-xl text-xs font-bold bg-gradient-to-r from-green-500 to-emerald-600 hover:from-green-400 hover:to-emerald-500 text-black shadow-lg shadow-green-500/20 transition-all active:scale-95 ml-auto"
             >
-              {copiedCipher ? <Check size={15} /> : <ShieldCheck size={15} />}
-              <span>一键生成加密密文并复制</span>
+              <ShieldCheck size={15} />
+              <span>保存修改到服务端曲库</span>
             </button>
           </div>
         </div>

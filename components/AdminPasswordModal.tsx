@@ -5,7 +5,7 @@ import { LEVEL_1_PASSWORD_HASH, verifyPasswordHash } from '../security';
 interface AdminPasswordModalProps {
   isOpen: boolean;
   onClose: () => void;
-  onSuccessUnlock: () => void;
+  onSuccessUnlock: (password: string) => void;
 }
 
 export const AdminPasswordModal: React.FC<AdminPasswordModalProps> = ({
@@ -44,7 +44,7 @@ export const AdminPasswordModal: React.FC<AdminPasswordModalProps> = ({
     try {
       const isValid = await verifyPasswordHash(inputPassword, LEVEL_1_PASSWORD_HASH);
       if (isValid) {
-        onSuccessUnlock();
+        onSuccessUnlock(inputPassword);
         onClose();
       } else {
         setErrorMessage('密码错误，请重新输入');

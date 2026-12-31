@@ -43,14 +43,14 @@ A modern, responsive music player built with React and Tailwind CSS, featuring p
 1. Install dependencies: `npm install`
 2. In the `vite.config.ts` file, configure the domain name of the deployed website within the `allowedHosts` field, and modify the port as needed (Note: the port opened when deploying the website on the server must match the port configured in `vite.config.ts`).
 3. Complete the "Security Configuration" and "Song Operations" sections below as needed.
-4. Build and run the production bundle: `npm run build && npm run preview` (or serve the `dist/` directory directly with a static web server such as Nginx / OpenResty).
+4. Build and serve with the Node server: `npm run build && npm start` (listens on port 5210 by default; override with `PORT`).
 
 > `npm run dev` is for local development only: it injects the Vite HMR WebSocket, which forces a full page reload whenever the connection drops on mobile networks. Do not use it for public deployment.
+> In production, `server/index.js` reads the library on the server and proxies audio/lyrics/covers. Real MP3 / LRC / cover URLs and the vault salt never appear in the built bundle or in DevTools.
 
 ### Song Operations
 
-The plaintext song library is maintained in `songs.raw.json` at the project root. After editing it, run the sync script to re-encrypt the data and write it into `constants.ts`.
-**Do not edit `constants.ts` manually** — the sync script overwrites the whole file.
+The plaintext song library is maintained in `songs.raw.json` at the project root. The server reads it directly and serves opaque media URLs (`/api/media/<token>/audio|lrc|cover`) via `/api/songs`, proxied by `/api/media`.
 
 1. Add song objects in standard JSON format to `songs.raw.json`.
 
@@ -60,13 +60,13 @@ The plaintext song library is maintained in `songs.raw.json` at the project root
    - `"cover"`: URL of the cover image (string)
    - `"lrc"`: URL of the lyrics file (string)
    - `"hide"`: Whether the song is hidden (optional; `true` or `"true"` hides it from the list until an administrator unlocks it)
-2. Run the sync command. The script encrypts all songs and overwrites `constants.ts`:
+2. Run the optional validation command:
 
    ```
    npm run sync:songs
    ```
 
-   (Equivalent to `node scripts/syncVault.js`)
+   (Equivalent to `node scripts/syncVault.js`; the server reloads `songs.raw.json` on startup or whenever the vault editor saves, so no frontend rebuild is needed)
 3. ~Access `/list` to get the music details list.~ (removed in version 1.0.3)
 
 ### Lyrics and Translation Format
@@ -101,13 +101,19 @@ Additional notes:
 
 The values shipped in this repository are **placeholders**. Replace them with your own before going live, otherwise the encrypted vault and the admin features will not work.
 
-1. **Encryption salt**
+1. **Server environment variables**
 
-   Change `VAULT_SALT` in `songVault.ts`, and change `VAULT_SALT` in `scripts/syncVault.js` to the **exact same value**.
-   If the two values differ, the client cannot decode the cipher and the playlist will be empty.
-   After changing the salt, run `npm run sync:songs` again to regenerate the cipher.
+   Copy `.env.example` to `.env` (or configure the container's `.env`) with these values, and **never commit `.env`**:
 
-   Generate a random salt (then paste it into both files):
+   - `VAULT_SALT` (required): server-side library salt / media token key. The server refuses to start without it.
+   - `SESSION_SECRET` (recommended): session and media token signing key; if omitted, a random value is generated on each start and old links stop working.
+   - `LEVEL_1_PASSWORD_HASH`, `LEVEL_2_PASSWORD_HASH`: server-side password hashes (the frontend still keeps a copy for UI validation until the next migration).
+   - `COOKIE_SECURE`: keep `true` for HTTPS; set `false` for local HTTP testing so the session cookie is stored.
+   - `PORT`: listening port, default `5210`.
+   - `PROXY_FIELDS`: comma-separated fields whose real URLs are hidden behind the server proxy (`url` audio, `lrc` lyrics, `cover` artwork); defaults to all three. Set `url,lrc` to serve cover art directly from the CDN for faster first paint.
+   - `MEDIA_TTL_SECONDS`: proxy URL lifetime in seconds, default `3600`; must exceed the longest song duration.
+
+   Generate a random salt:
 
    ```
    node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
@@ -115,12 +121,12 @@ The values shipped in this repository are **placeholders**. Replace them with yo
 
 2. **Administrator password hashes**
 
-   Replace the two hashes in `security.ts` (only irreversible hashes are stored, never plaintext passwords):
+   Configure the same two hashes in the server environment and in `security.ts` (only irreversible hashes are stored, never plaintext passwords):
 
    - `LEVEL_1_PASSWORD_HASH`: level 1 password, used to **reveal hidden songs** in the playlist
    - `LEVEL_2_PASSWORD_HASH`: level 2 password, used to enter the **vault plaintext editor**
 
-   Both 64-character SHA-256 and 32-character MD5 hashes are supported (detected by length). Generate a SHA-256 hash:
+   The server supports 64-character SHA-256 and `$scrypt$<salt>$<hex>` hashes. Generate a SHA-256 hash:
 
    ```
    node -e "console.log(require('crypto').createHash('sha256').update('your-password').digest('hex'))"
@@ -148,14 +154,9 @@ The values shipped in this repository are **placeholders**. Replace them with yo
    - Format / align the JSON
    - Copy the plaintext JSON (paste it into `songs.raw.json`)
    - Download it as `songs.raw.json` into the project root
-   - Generate the encrypted cipher and copy it in one click (paste it back into `constants.ts`)
+   - Save changes to the server library (writes back to `songs.raw.json` and immediately refreshes the player library and media tokens)
    - Lock and exit, restoring the level 2 protection
-4. Two ways to apply your changes, pick either one:
-
-   - **Replace the cipher directly (fastest):** edit the plaintext in the editor → click "一键生成加密密文并复制" (generate and copy the cipher) → replace the whole value of `ENCRYPTED_SONG_VAULT` in `constants.ts` with the copied cipher, i.e. `export const ENCRYPTED_SONG_VAULT = "paste-the-new-cipher-here";`
-   - **Sync locally:** edit the plaintext in the editor → click "下载 raw.json" (download raw.json) or "复制明文 JSON" (copy plaintext JSON) and overwrite `songs.raw.json` at the project root → run `npm run sync:songs` locally
-
-   **Note:** the editor encrypts using the salt in `songVault.ts`, while the local script uses the salt in `scripts/syncVault.js`. The two methods are interchangeable only when both salts are identical.
+4. To apply changes: edit the plaintext in the editor → click "保存修改到服务端曲库" (requires a level-2 server session). You can also edit `songs.raw.json` directly on the server.
 
 ### Toggling Lyrics Translation
 

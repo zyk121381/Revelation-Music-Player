@@ -43,14 +43,14 @@
 1. 安装依赖项：`npm install`
 2. 在 `vite.config.ts` 文件中 `allowedHosts` 的中配置部署网站的域名，并按需修改端口（注意：服务器部署网站时开放的端口必须与 `vite.config.ts` 中配置的端口一致）
 3. 按需完成「安全配置」与「歌曲操作」（详见下方两节）
-4. 构建并运行生产版本：`npm run build && npm run preview`（也可将 `dist/` 目录直接交给 Nginx / OpenResty 等静态服务器托管）。
+4. 构建并由服务端托管：`npm run build && npm start`（默认监听 5210 端口，可通过 `PORT` 环境变量修改）。
 
 > `npm run dev` 仅用于本地开发：它会注入 Vite HMR WebSocket，移动端网络波动或长连接被断开时会自动触发整页刷新，请勿直接用于公开部署。
+> 生产环境由 `server/index.js` 读取服务端曲库并代理音频/歌词/封面，前端构建产物与开发者面板中不会出现真实 MP3 / LRC / 封面直链，也看不到曲库盐值。
 
 ### 歌曲操作
 
-歌曲明文统一维护在项目根目录的 `songs.raw.json`，修改后使用同步脚本重新加密并写入 `constants.ts`。
-**请勿手动编辑 `constants.ts`**，运行同步脚本会整体覆盖该文件。
+歌曲明文统一维护在项目根目录的 `songs.raw.json`，由服务端直接读取并通过 `/api/songs` 下发不透明媒体地址（`/api/media/<token>/audio|lrc|cover`），由 `/api/media` 代理转发真实资源。
 
 1. 在 `songs.raw.json` 中按标准JSON格式添加歌曲对象。
 
@@ -60,13 +60,13 @@
    - `"cover"`：封面图片的 URL（字符串）
    - `"lrc"`：歌词文件的 URL（字符串）
    - `"hide"`：是否为隐藏歌曲（选填，填入 `true` 或 `"true"` 时，该歌曲默认不在列表中显示，需管理员解锁）
-2. 运行同步命令，脚本会自动加密全部歌曲并覆盖写入 `constants.ts`：
+2. 运行校验命令（可选，检查 JSON 格式与歌曲数量）：
 
    ```
    npm run sync:songs
    ```
 
-   （等价于 `node scripts/syncVault.js`）
+   （等价于 `node scripts/syncVault.js`；服务端每次启动或曲库保存时会自动重新加载 `songs.raw.json`，无需重新构建前端）
 3. ~访问 `/list` 可获取音乐详情列表~（已于1.0.3版本移除）
 
 ### 歌词与翻译格式
@@ -101,13 +101,19 @@
 
 仓库中的配置为**占位值**，正式使用前必须替换为自己的配置，否则加密曲库与管理功能无法正常工作：
 
-1. **加密盐值**
+1. **服务端环境变量**
 
-   修改 `songVault.ts` 中的 `VAULT_SALT`，并同步修改 `scripts/syncVault.js` 中的 `VAULT_SALT`。
-   **两处盐值必须完全一致**，否则前端无法解码密文，播放列表会显示为空。
-   修改盐值后需重新运行 `npm run sync:songs` 生成新的密文。
+   复制 `.env.example` 为 `.env`（或在 1Panel 容器环境的 `.env` 中配置），填入以下变量，**切勿提交 `.env`**：
 
-   生成一个随机盐值（复制到上述两个文件）：
+   - `VAULT_SALT`（必需）：服务端曲库盐值 / 媒体令牌派生密钥；未配置时服务拒绝启动。
+   - `SESSION_SECRET`（建议）：会话与媒体令牌签名密钥；不配置时每次启动随机生成，会导致旧链接失效。
+   - `LEVEL_1_PASSWORD_HASH`、`LEVEL_2_PASSWORD_HASH`：服务端校验密码所需哈希（当前前端仍保留一份用于界面校验，后续将完全迁移到服务端）。
+   - `COOKIE_SECURE`：HTTPS 部署保持 `true`；本地 HTTP 测试设为 `false`，否则浏览器不会保存会话 Cookie。
+   - `PORT`：监听端口，默认 `5210`。
+   - `PROXY_FIELDS`：需要通过服务端代理隐藏真实直链的字段，逗号分隔，可选 `url`（音频）、`lrc`（歌词）、`cover`（封面），默认全部代理；若希望封面直连 CDN 加快首屏，可设为 `url,lrc`。
+   - `MEDIA_TTL_SECONDS`：代理地址有效期（秒），默认 `3600`，须大于单首歌曲最长播放时长。
+
+   生成一个随机盐值：
 
    ```
    node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"
@@ -115,12 +121,12 @@
 
 2. **管理员密码哈希**
 
-   替换 `security.ts` 中的两个哈希值（代码中只保存不可逆哈希，不保存明文密码）：
+   在服务端环境变量与 `security.ts` 中同步配置两个哈希值（代码中只保存不可逆哈希，不保存明文密码）：
 
    - `LEVEL_1_PASSWORD_HASH`：一级密码，用于在播放列表中**显示隐藏歌曲**
-   - `LEVEL_2_PASSWORD_HASH`：二级密码，用于进入**曲库明文维护与加密助手**
+   - `LEVEL_2_PASSWORD_HASH`：二级密码，用于进入**曲库明文维护助手**
 
-   支持 64 位 SHA-256 或 32 位 MD5（按长度自动识别）。生成 SHA-256 哈希：
+   服务端支持 64 位 SHA-256 或 `$scrypt$<salt>$<hex>` 格式。生成 SHA-256 哈希：
 
    ```
    node -e "console.log(require('crypto').createHash('sha256').update('你的密码').digest('hex'))"
@@ -139,7 +145,7 @@
 3. 此时按钮变为「已解锁」，点击即可重新锁定并隐藏私密歌曲
 4. 解锁状态**不会写入本地缓存**，刷新页面后自动恢复锁定
 
-#### 2. 曲库明文维护与加密助手
+#### 2. 曲库明文维护助手
 
 1. 先完成**一级解锁**，播放列表头部会出现「曲库助手」按钮
 2. 点击后输入**二级管理员密码**进入（该助手包含全部直链信息，每次打开都需重新验证）
@@ -148,14 +154,9 @@
    - 「格式化对齐」：自动排版 JSON
    - 「复制明文 JSON」：复制到剪贴板，可粘贴进 `songs.raw.json`
    - 「下载 raw.json」：下载为 `songs.raw.json` 保存到项目根目录
-   - 「一键生成加密密文并复制」：生成最新密文并复制，可粘贴回 `constants.ts`
+   - 「保存修改到服务端曲库」：直接写回服务器 `songs.raw.json`，并立即刷新前端曲库与媒体令牌
    - 「锁定退出」：重新锁定二级保护
-4. 改动生效有两种方式，任选其一：
-
-   - **直接替换密文（最快）**：在助手中改好明文 → 点击「一键生成加密密文并复制」 → 用复制到的密文整体替换 `constants.ts` 中 `ENCRYPTED_SONG_VAULT` 的值，即 `export const ENCRYPTED_SONG_VAULT = "粘贴新的密文";`
-   - **本地同步**：在助手中改好明文 → 点击「下载 raw.json」或「复制明文 JSON」覆盖项目根目录的 `songs.raw.json` → 本地运行 `npm run sync:songs`
-
-   **注意：** 助手生成密文使用的是 `songVault.ts` 中的盐值，本地脚本使用的是 `scripts/syncVault.js` 中的盐值，两种方式只有在两处盐值相同时才可互换。
+4. 改动生效方式：在助手中改好明文 → 点击「保存修改到服务端曲库」（服务端会话达到二级权限时才允许写入）；也可以直接编辑服务器上的 `songs.raw.json`。
 
 ### 歌词翻译的开关
 

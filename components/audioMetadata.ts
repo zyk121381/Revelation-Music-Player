@@ -191,16 +191,14 @@ export async function getAudioMetadata(
 
       let parsed = parseMp3Header(bytes) || parseFlacHeader(bytes) || parseWavHeader(bytes);
 
-      // 如果有总大小和时长，结合计算真实的平均比特率 (VBR / AAC / M4A 特别准)
-      if (totalBytes && duration && duration > 0) {
+      // 已解析出 MP3/FLAC/WAV 文件头时直接采用其码率：这些文件多为 CBR，
+      // 文件头稳定准确；而总字节包含 ID3/封面标签、浏览器 duration 在未缓冲
+      // 完成时可能只是估算值，用 totalBytes/duration 计算会大幅跳动。
+      // 仅在无法解析文件头（如 AAC/M4A）时用总字节与时长估算平均码率。
+      if (!parsed && totalBytes && duration && duration > 0 && Number.isFinite(duration)) {
         const calculatedBitrate = Math.round((totalBytes * 8) / (duration * 1000));
         if (calculatedBitrate > 0) {
-          if (!parsed) {
-            parsed = { sampleRate: 44100, bitrate: calculatedBitrate };
-          } else {
-            // 如果解析出的比特率偏差大或属于计算型，以计算出的实际比特率为准
-            parsed.bitrate = calculatedBitrate;
-          }
+          parsed = { sampleRate: 44100, bitrate: calculatedBitrate };
         }
       }
 
