@@ -1,7 +1,7 @@
 {
   "name": "Revelation Music Player",
   "private": true,
-  "version": "3.1.4-preview",
+  "version": "3.1.4",
   "type": "module",
   "scripts": {
     "dev": "vite",
