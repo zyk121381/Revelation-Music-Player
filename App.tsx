@@ -1,5 +1,4 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
-import { SONG_LIST } from './constants';
 import { Song, PlayMode } from './types';
 import { PlayerControls } from './components/PlayerControls';
 import { ProgressBar } from './components/ProgressBar';
@@ -35,52 +34,25 @@ import {
 // 是否为环境光所致。该效果是 3.1.0 新增的，3.0.1 并不存在。
 const ENABLE_AMBIENT_LIGHTING = true;
 
+// 曲库尚未从服务端返回时的占位歌曲，避免首屏 currentSong 为 undefined
+const EMPTY_SONG: Song = { name: '', artist: '', url: '', cover: '', lrc: '' };
+
 // 主应用组件
 const App: React.FC = () => {
   // 状态
-  const [playlist, setPlaylist] = useState<Song[]>(() => {
-    const params = new URLSearchParams(window.location.search);
-    const name = params.get('name');
-    const url = params.get('audio') || params.get('url'); // 使用 audio 替代 url 避免 Vite 冲突
-    const playerSongName = params.get('player');
-
-    if (name && url) {
-      return [{
-        name,
-        artist: params.get('artist') || 'Unknown Artist',
-        url,
-        cover: params.get('cover') || 'https://picsum.photos/seed/custom/500/500',
-        lrc: params.get('lrc') || ''
-      }, ...SONG_LIST];
-    }
-    
-    if (playerSongName) {
-      const targetSongIndex = SONG_LIST.findIndex(song => song.name === playerSongName);
-      if (targetSongIndex !== -1) {
-        // 将目标歌曲移动到列表顶部
-        const newPlaylist = [...SONG_LIST];
-        const [targetSong] = newPlaylist.splice(targetSongIndex, 1);
-        newPlaylist.unshift(targetSong);
-        return newPlaylist;
-      }
-    }
-
-    return SONG_LIST;
-  });
+  const [playlist, setPlaylist] = useState<Song[]>([]);
 
   const [currentSongIndex, setCurrentSongIndex] = useState<number>(0);
   const [isPlaying, setIsPlaying] = useState<boolean>(false);
   const [showAutoPlayAlert, setShowAutoPlayAlert] = useState<boolean>(() => {
     const params = new URLSearchParams(window.location.search);
     const hasCustomSong = !!(params.get('name') && (params.get('audio') || params.get('url')));
-    const hasPlayerSong = !!params.get('player') && SONG_LIST.some(song => song.name === params.get('player'));
-    return hasCustomSong || hasPlayerSong;
+    return hasCustomSong;
   });
   const [playMode, setPlayMode] = useState<PlayMode>(() => {
     const params = new URLSearchParams(window.location.search);
     const hasCustomSong = !!(params.get('name') && (params.get('audio') || params.get('url')));
-    const hasPlayerSong = !!params.get('player') && SONG_LIST.some(song => song.name === params.get('player'));
-    return (hasCustomSong || hasPlayerSong) ? PlayMode.LOOP : PlayMode.SEQUENCE;
+    return hasCustomSong ? PlayMode.LOOP : PlayMode.SEQUENCE;
   });
   const [currentTime, setCurrentTime] = useState<number>(0);
   const [duration, setDuration] = useState<number>(0);
@@ -158,9 +130,70 @@ const App: React.FC = () => {
     return playlist.filter(song => isSongHidden(song)).length;
   }, [playlist]);
 
-  const handleUnlockSuccess = () => {
+  // 从服务端曲库接口加载歌曲（真实音频/歌词地址不进入前端源码与构建产物）
+  const applyServerSongs = useCallback((songs: Song[], unlocked: boolean) => {
+    const params = new URLSearchParams(window.location.search);
+    const name = params.get('name');
+    const url = params.get('audio') || params.get('url');
+    const playerSongName = params.get('player');
+    let list = songs;
+    if (name && url) {
+      list = [{
+        name,
+        artist: params.get('artist') || 'Unknown Artist',
+        url,
+        cover: params.get('cover') || 'https://picsum.photos/seed/custom/500/500',
+        lrc: params.get('lrc') || ''
+      }, ...songs];
+      setShowAutoPlayAlert(true);
+      setPlayMode(PlayMode.LOOP);
+    } else if (playerSongName) {
+      const idx = songs.findIndex(song => song.name === playerSongName);
+      if (idx !== -1) {
+        list = [...songs];
+        const [targetSong] = list.splice(idx, 1);
+        list.unshift(targetSong);
+        setShowAutoPlayAlert(true);
+        setPlayMode(PlayMode.LOOP);
+      }
+    }
+    setPlaylist(list);
+    setIsUnlocked(unlocked);
+  }, []);
+
+  const refreshSongs = useCallback(async (expectedUnlocked?: boolean) => {
+    try {
+      const res = await fetch('/api/songs', { credentials: 'same-origin' });
+      if (!res.ok) throw new Error('failed to load songs');
+      const data = await res.json();
+      applyServerSongs(Array.isArray(data.songs) ? data.songs : [], expectedUnlocked ?? !!data.level1);
+    } catch (err) {
+      console.error('加载曲库失败', err);
+    }
+  }, [applyServerSongs]);
+
+  useEffect(() => {
+    void refreshSongs();
+  }, [refreshSongs]);
+
+  const handleUnlockSuccess = async (password: string) => {
     const currentPlayingSong = visiblePlaylist[currentSongIndex];
-    setIsUnlocked(true);
+    try {
+      const authRes = await fetch('/api/auth', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ level: 1, password }),
+      });
+      if (!authRes.ok) {
+        setIsPasswordModalOpen(true);
+        return;
+      }
+    } catch {
+      setIsPasswordModalOpen(true);
+      return;
+    }
+    await refreshSongs(true);
     // 解锁后所有歌曲可见，重新定位当前歌曲的索引，避免歌曲跳变
     if (currentPlayingSong) {
       const newIdx = playlist.findIndex(s => s.name === currentPlayingSong.name && s.url === currentPlayingSong.url);
@@ -173,6 +206,13 @@ const App: React.FC = () => {
   const handleToggleLock = () => {
     const currentPlayingSong = visiblePlaylist[currentSongIndex];
     setIsUnlocked(false);
+    setIsVaultEditorOpen(false);
+    void fetch('/api/auth', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'logout' }),
+    }).then(() => refreshSongs(false)).catch(() => {});
     try {
       localStorage.removeItem('revelation_unlocked');
       sessionStorage.removeItem('revelation_unlocked');
@@ -222,8 +262,8 @@ const App: React.FC = () => {
   // 引用
   const audioRef = useRef<HTMLAudioElement>(null);
   const currentLoadedSongUrlRef = useRef<string>('');
-  
-  const currentSong = visiblePlaylist[currentSongIndex] || visiblePlaylist[0] || playlist[0];
+
+  const currentSong = visiblePlaylist[currentSongIndex] || visiblePlaylist[0] || playlist[0] || EMPTY_SONG;
 
   // 当前播放行歌词（用于单行展示）
   const activeLyricIndex = parsedLyrics.findIndex((line, index) => {
@@ -405,6 +445,7 @@ const App: React.FC = () => {
     // 检查音频 URL 是否真正改变。
     // 如果是因为【解锁隐藏歌曲】或【重新锁定隐藏歌曲】导致列表长度或当前索引发生微调，
     // 但正在播放的音频 URL 并没有变，则不重新 load() 或 reset 进度，保持原样无缝播放。
+    if (!currentSong.url) return;
     if (currentLoadedSongUrlRef.current === currentSong.url) {
       return;
     }
@@ -513,6 +554,10 @@ const App: React.FC = () => {
     }
 
     let isCancelled = false;
+    if (!currentSong.url) {
+      setAudioQuality({ sampleRate: '44.1kHz', bitrate: '320kbps' });
+      return;
+    }
     getAudioMetadata(currentSong.url, duration).then((info) => {
       if (!isCancelled) {
         setAudioQuality(info);
@@ -526,6 +571,7 @@ const App: React.FC = () => {
   // 实时提取当前专辑封面的主色调与氛围流光 (随切歌自适应过渡)
   useEffect(() => {
     let isCancelled = false;
+    if (!currentSong.cover) return;
     extractPaletteFromImage(currentSong.cover, currentSong.name).then((pal) => {
       if (!isCancelled) {
         setAmbientPalette(pal);
@@ -536,8 +582,16 @@ const App: React.FC = () => {
     };
   }, [currentSong.cover, currentSong.name]);
 
+  if (!currentSong.url) {
+    return (
+      <div className="h-[100dvh] w-full flex items-center justify-center bg-gray-950 text-gray-400 text-sm select-none">
+        正在加载曲库...
+      </div>
+    );
+  }
+
   return (
-    <div 
+    <div
       className="relative h-[100dvh] min-h-[100dvh] max-h-[100dvh] w-full flex flex-col overflow-hidden font-sans bg-gray-950 text-white select-none"
       style={{
         '--theme-color': ambientPalette.themeColor,
@@ -1245,7 +1299,7 @@ const App: React.FC = () => {
       <SongVaultEditorModal
         isOpen={isVaultEditorOpen}
         onClose={() => setIsVaultEditorOpen(false)}
-        songs={playlist}
+        onSaved={refreshSongs}
       />
 
       {/* 自定义弹窗：自动播放提示 */}
