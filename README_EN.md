@@ -66,6 +66,7 @@ Fill in the following variables in the 1Panel environment variables or the proje
 | --- | --- |
 | `VAULT_SALT` | Required; server-side vault salt / media token key. The server refuses to start without it |
 | `SESSION_SECRET` | Recommended; session and media token signing key; if omitted, a random value is generated on each start and old links stop working |
+| `SESSION_SECRET_PREVIOUS` | Optional; old secret(s) retained during a seamless rotation (comma-separated, multiple allowed). Signing uses only `SESSION_SECRET`; verification accepts both the current and previous keys — see "Session Renewal and Seamless SESSION_SECRET Rotation" below |
 | `LEVEL_1_PASSWORD_HASH` | Level 1 password hash, used to reveal hidden songs in the playlist |
 | `LEVEL_2_PASSWORD_HASH` | Level 2 password hash, used to enter the vault plaintext editor |
 | `COOKIE_SECURE` | Keep `true` for HTTPS; set `false` for local HTTP testing so the session cookie is stored |
@@ -74,6 +75,22 @@ Fill in the following variables in the 1Panel environment variables or the proje
 | `MEDIA_TTL_SECONDS` | Proxy URL lifetime in seconds, default `3600`; must exceed the longest song duration |
 
 Password hashes live only in server environment variables; the frontend bundle contains no password hashes or salt, and all verification happens on the server.
+
+### 3. Session Renewal and Seamless SESSION_SECRET Rotation
+
+Both the session cookie and media tokens are HMAC-signed. The session itself is stored in a **self-contained signed cookie** (`rm_sid`), with no dependency on process memory, so rebuilding the container after an environment-variable change does not sign users out. It also supports **sliding renewal + expiry grace**:
+
+- The cookie is re-signed and extended by 12 hours (capped at a 7-day absolute lifetime) only when less than 6 hours remain, it has already expired, or it was signed with an older key. The many audio Range requests during playback do not emit a `Set-Cookie` on every request;
+- Within 24 hours after the cookie expires, the original cookie can still seamlessly renew it, preserving `sid` and unlock state. Media URLs already issued in the page do not break just because their `exp` is in the past, so switching to the next song after a long listening session does not fail;
+- A session has a hard ceiling of 7 days from initial issuance (`SESSION_MAX_LIFETIME`), after which a fresh session is required.
+
+Setting `SESSION_SECRET_PREVIOUS` lets open pages and playing audio links keep passing verification during a key rotation:
+
+1. In 1Panel, put the old secret into `SESSION_SECRET_PREVIOUS` and a new random secret into `SESSION_SECRET`, then confirm and restart the container (secrets containing `$` still need `$$`);
+2. Existing sessions and old media links remain valid and their cookies are re-signed with the new key on the next request; new visitors directly receive cookies and media links signed with the new key;
+3. After 48 hours (12-hour session lifetime + 24-hour grace), clear `SESSION_SECRET_PREVIOUS` and restart. Tokens signed with the old key become permanently invalid and the rotation is complete.
+
+> During the transition the old key is still accepted — that is the price of not kicking users out: **if you suspect the secret has leaked, skip `SESSION_SECRET_PREVIOUS` and rotate `SESSION_SECRET` directly to force invalidation**. `VAULT_SALT` also feeds the media-token HMAC; if you ever rotate it, it must be handled with the same keyring approach (or removed from the token formula).
 
 Generate a random salt:
 
@@ -121,7 +138,7 @@ Two different config locations, two different rules:
 - **Project `.env` file** (parsed by dotenv, no Compose interpolation): use **single** `$` — `$scrypt$<salt>$<hex>`, do **not** double it;
 - **1Panel environment variables / docker-compose.yml** (processed by Compose interpolation): use **double** `$$` — `$$scrypt$$<salt>$$<hex>`. Any `$` appearing in `VAULT_SALT`, `SESSION_SECRET`, etc. must also be doubled.
 
-If Windows PowerShell makes `node -e '...require("crypto")...'` fail with `ERR_INVALID_ARG_TYPE` (PowerShell strips the inner double quotes, so `require(crypto)` resolves to Node's global `crypto` object), run the command in Bash/WSL, or save it to a `.js` file and run `node gen_hash.js your-password`. Rebuilding after an env change clears sessions and admin unlock state, so simply refresh and re-enter the password.
+If Windows PowerShell makes `node -e '...require("crypto")...'` fail with `ERR_INVALID_ARG_TYPE` (PowerShell strips the inner double quotes, so `require(crypto)` resolves to Node's global `crypto` object), run the command in Bash/WSL, or save it to a `.js` file and run `node gen_hash.js your-password`. Changing `VAULT_SALT` or password hashes rebuilds the container and requires refreshing the page and re-entering the administrator password; rotating only `SESSION_SECRET` can keep users online via the seamless rotation above.
 
 **Online scrypt generators are also supported (multi-format compatible)**:
 
@@ -343,11 +360,11 @@ Revelation-Music-Player/
 ## ⚙️ Implementation Notes
 
 1. Production does not use `npm run dev`: a dropped Vite HMR WebSocket forces a full page reload on mobile, so `server/index.js` serves the static build instead;
-2. `index` in a media URL is the raw library index, `exp` matches the session lifetime, and the token is derived via HMAC from `SESSION_SECRET` and `VAULT_SALT`, so unlocking or locking does not change the current song's media URL;
+2. `index` in a media URL is the raw library index, `exp` matches the session lifetime, and the token is derived via HMAC from `SESSION_SECRET` and `VAULT_SALT` (verification tries a keyring), so unlocking or locking does not change the current song's media URL;
 3. `/api/media` proxies only the fields enabled in `PROXY_FIELDS`; audio and lyrics are proxied by default while covers can come directly from the CDN. Media responses use `private, no-store` and direct address-bar opens are denied;
 4. Covers and lyrics have a short-lived in-memory server cache; audio Range requests are never cached;
 5. Audio quality analysis trusts MP3 / FLAC / WAV frame header bitrate first, avoiding wild swings from browser-estimated duration before full buffering;
-6. Session and unlock state live in server memory; rebuilding the container clears both, so refresh the page and re-enter the administrator password.
+6. Session and unlock state live in a self-contained signed cookie and survive container rebuilds; sliding renewal with an expiry grace keeps long listening sessions alive when switching songs. Logging out only clears unlock permissions while preserving the same session and media-token lifetime, so re-locking does not reload the currently playing audio. Because it is stateless, an old cookie remains valid during its grace period.
 
 ## 📄 License
 

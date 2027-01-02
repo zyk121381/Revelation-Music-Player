@@ -45,6 +45,11 @@ const VAULT_SALT = process.env.VAULT_SALT;
 const LEVEL_1_PASSWORD_HASH = process.env.LEVEL_1_PASSWORD_HASH;
 const LEVEL_2_PASSWORD_HASH = process.env.LEVEL_2_PASSWORD_HASH;
 const SESSION_SECRET = process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
+// 无感轮换：签发只用 SECRETS[0]（当前密钥），验签依次尝试当前与历史密钥（逗号分隔，可填多个）
+const SECRETS = [...new Set([
+  SESSION_SECRET,
+  ...(process.env.SESSION_SECRET_PREVIOUS || '').split(',').map(s => s.trim()).filter(Boolean),
+])];
 
 if (!VAULT_SALT) {
   console.error('[startup] 缺少必需环境变量 VAULT_SALT，请在 /.env 或项目 .env 中配置后再启动。');
@@ -66,9 +71,27 @@ function loadSongs() {
 }
 
 function mediaToken(sid, index, song, exp) {
-  return crypto.createHmac('sha256', SESSION_SECRET)
-    .update(`media:${VAULT_SALT}:${sid}:${index}:${song.name || ''}:${exp}`)
-    .digest('hex').slice(0, 24);
+  return signHmac(mediaPayload(sid, index, song, exp), 24);
+}
+
+function mediaPayload(sid, index, song, exp) {
+  return `media:${VAULT_SALT}:${sid}:${index}:${song.name || ''}:${exp}`;
+}
+
+// 用当前密钥签发定长 HMAC；验签走密钥环并做恒定时间比对，返回命中的密钥下标（-1 表示未命中）
+function signHmac(data, length) {
+  return crypto.createHmac('sha256', SECRETS[0]).update(data).digest('hex').slice(0, length);
+}
+
+function verifyHmacKeyIndex(data, signature, length) {
+  if (typeof signature !== 'string' || signature.length !== length || !/^[0-9a-f]+$/i.test(signature)) return -1;
+  const sig = signature.toLowerCase();
+  let matched = -1;
+  for (let i = 0; i < SECRETS.length; i++) {
+    const candidate = crypto.createHmac('sha256', SECRETS[i]).update(data).digest('hex').slice(0, length);
+    if (safeEqualHex(candidate, sig)) matched = i;
+  }
+  return matched;
 }
 
 function isHidden(song) {
@@ -87,8 +110,11 @@ function toClientSong(song, index, sid, exp) {
 
 loadSongs();
 
-const sessions = new Map();
 const SESSION_TTL = 12 * 60 * 60 * 1000;
+// 活动滑动续期 + 过期宽限，确保长时间听歌时切换下一首不会因会话过期而中断
+const SESSION_GRACE = 24 * 60 * 60 * 1000;
+const SESSION_MAX_LIFETIME = 7 * 24 * 60 * 60 * 1000;
+const SESSION_COOKIE = 'rm_sid';
 const attempts = new Map();
 
 function getCookies(req) {
@@ -100,20 +126,80 @@ function getCookies(req) {
   return out;
 }
 
-function getSession(req, res, createIfMissing = false) {
-  const sid = getCookies(req).rm_sid;
-  if (sid && sessions.has(sid)) {
-    const s = sessions.get(sid);
-    if (s.exp > Date.now()) return s;
-    sessions.delete(sid);
-  }
-  if (!createIfMissing) return null;
-  const newSid = crypto.randomBytes(32).toString('hex');
-  const session = { sid: newSid, level1: false, level2: false, exp: Date.now() + SESSION_TTL, mediaExp: Date.now() + SESSION_TTL };
-  sessions.set(newSid, session);
-  const attrs = [`rm_sid=${newSid}`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=43200'];
+// 无状态签名 Cookie：rm_sid = base64url(JSON{sid,iat,level1,level2,exp,mediaExp}) + '.' + HMAC(currentSecret)
+// 容器重建 / 环境变量变更不再清空会话；解锁或重新锁定后需重新签发以更新 level 标志
+function setSessionCookie(res, s) {
+  const payload = Buffer.from(JSON.stringify({
+    sid: s.sid, iat: s.iat, level1: !!s.level1, level2: !!s.level2, exp: s.exp, mediaExp: s.mediaExp,
+  })).toString('base64url');
+  const value = `${payload}.${signHmac(payload, 64)}`;
+  const attrs = [
+    `${SESSION_COOKIE}=${value}`,
+    'Path=/', 'HttpOnly', 'SameSite=Lax',
+    `Max-Age=${Math.max(0, Math.floor((s.exp - Date.now()) / 1000))}`,
+  ];
   if (COOKIE_SECURE) attrs.push('Secure');
   res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function clearSessionCookie(res) {
+  const attrs = [`${SESSION_COOKIE}=`, 'Path=/', 'HttpOnly', 'SameSite=Lax', 'Max-Age=0'];
+  if (COOKIE_SECURE) attrs.push('Secure');
+  res.setHeader('Set-Cookie', attrs.join('; '));
+}
+
+function parseSessionCookie(value) {
+  if (typeof value !== 'string') return null;
+  const dot = value.lastIndexOf('.');
+  if (dot <= 0 || dot === value.length - 1) return null;
+  const payload = value.slice(0, dot);
+  const keyIndex = verifyHmacKeyIndex(payload, value.slice(dot + 1), 64);
+  if (keyIndex < 0) return null;
+  let data;
+  try { data = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8')); }
+  catch { return null; }
+  if (!data || typeof data.sid !== 'string' || !data.sid
+      || !Number.isFinite(data.exp) || !Number.isFinite(data.mediaExp)) return null;
+  return {
+    session: {
+      sid: data.sid,
+      iat: Number.isFinite(data.iat) ? data.iat : data.exp - SESSION_TTL,
+      level1: data.level1 === true,
+      level2: data.level2 === true,
+      exp: data.exp,
+      mediaExp: data.mediaExp,
+    },
+    rotated: keyIndex > 0,
+  };
+}
+
+function getSession(req, res, createIfMissing = false) {
+  const parsed = parseSessionCookie(getCookies(req)[SESSION_COOKIE]);
+  const now = Date.now();
+  if (parsed) {
+    const s = parsed.session;
+    const hardDeadline = s.iat + SESSION_MAX_LIFETIME;
+    // 仅在剩余不足半程、已过期（宽限期内）或旧密钥签发时才重签 Cookie：
+    // 播放期间大量音频 Range 请求不会每次都下发 Set-Cookie；续期保留 sid 与解锁状态，
+    // 避免长时间听歌切歌时旧媒体链接验不过。
+    if (now < hardDeadline && s.exp + SESSION_GRACE > now) {
+      const remainingBefore = s.exp - now;
+      const nearExpiry = remainingBefore < SESSION_TTL / 2;
+      if ((parsed.rotated || nearExpiry) && res && !res.headersSent) {
+        if (nearExpiry) {
+          const nextExp = Math.min(now + SESSION_TTL, hardDeadline);
+          s.exp = Math.max(s.exp, nextExp);
+          s.mediaExp = Math.max(s.mediaExp, nextExp);
+        }
+        setSessionCookie(res, s);
+      }
+      return s;
+    }
+    if (res && !res.headersSent) clearSessionCookie(res);
+  }
+  if (!createIfMissing) return null;
+  const session = { sid: crypto.randomBytes(32).toString('hex'), iat: now, level1: false, level2: false, exp: now + SESSION_TTL, mediaExp: now + SESSION_TTL };
+  if (res) setSessionCookie(res, session);
   return session;
 }
 
@@ -271,7 +357,10 @@ const server = http.createServer(async (req, res) => {
         // 仅清除解锁权限，保留同一会话与媒体令牌有效期：重新锁定隐藏歌曲时
         // 可见歌曲的代理地址不变，不会导致正在播放的音频被重新加载。
         const session = getSession(req, res, false);
-        if (session) { session.level1 = false; session.level2 = false; }
+        if (session) {
+          session.level1 = false; session.level2 = false;
+          setSessionCookie(res, session);
+        }
         return sendJson(res, 200, { ok: true, level1: false, level2: false });
       }
       const level = Number(body.level);
@@ -280,6 +369,7 @@ const server = http.createServer(async (req, res) => {
       const session = getSession(req, res, true);
       if (level === 2) { session.level2 = true; session.level1 = true; }
       else session.level1 = true;
+      setSessionCookie(res, session);
       return sendJson(res, 200, { ok: true, level1: session.level1, level2: session.level2 });
     }
 
@@ -323,9 +413,11 @@ const server = http.createServer(async (req, res) => {
       const index = Number(indexStr);
       const exp = Number(expStr);
       if (!Number.isInteger(index) || index < 0 || index >= rawSongs.length) return sendJson(res, 404, { error: 'media not found' });
-      if (exp < Date.now() - 30 * 1000) return sendJson(res, 403, { error: 'media link expired' });
+      // 会话可滑动/宽限续期，页面里先前签发的媒体地址 exp 可能已早于当前时间；
+      // 只要 Cookie 仍有效且 HMAC 与同一 sid 匹配就继续放行，避免切歌时断流。
+      if (exp > session.mediaExp + 30 * 1000) return sendJson(res, 403, { error: 'media link expired' });
       const song = rawSongs[index];
-      if (!safeEqualHex(token, mediaToken(session.sid, index, song, exp))) return sendJson(res, 403, { error: 'invalid media link' });
+      if (verifyHmacKeyIndex(mediaPayload(session.sid, index, song, exp), token, 24) < 0) return sendJson(res, 403, { error: 'invalid media link' });
       if (!isMediaRequestAllowed(req, kind)) return sendJson(res, 403, { error: 'direct access denied' });
       const realUrl = song?.[kind === 'audio' ? 'url' : kind];
       if (typeof realUrl !== 'string' || !realUrl) return sendJson(res, 404, { error: 'media not found' });

@@ -66,6 +66,7 @@ npm run build && npm start
 | --- | --- |
 | `VAULT_SALT` | 必需，服务端曲库盐值 / 媒体令牌派生密钥；未配置时服务拒绝启动 |
 | `SESSION_SECRET` | 建议配置，会话与媒体令牌签名密钥；不配置时每次启动随机生成，会导致旧链接失效 |
+| `SESSION_SECRET_PREVIOUS` | 可选，无感轮换过渡期保留的旧密钥（逗号分隔可填多个）；签发只用 `SESSION_SECRET`，验签兼容当前与旧密钥，详见下方「会话续期与无感轮换」 |
 | `LEVEL_1_PASSWORD_HASH` | 一级密码哈希，用于在播放列表中显示隐藏歌曲 |
 | `LEVEL_2_PASSWORD_HASH` | 二级密码哈希，用于进入曲库明文维护助手 |
 | `COOKIE_SECURE` | HTTPS 部署保持 `true`；本地 HTTP 测试设为 `false`，否则浏览器不会保存会话 Cookie |
@@ -74,6 +75,22 @@ npm run build && npm start
 | `MEDIA_TTL_SECONDS` | 代理地址有效期（秒），默认 `3600`，须大于单首歌曲最长播放时长 |
 
 密码哈希只保存在服务端环境变量中，前端构建产物不包含任何密码哈希或盐值，验证全部由服务端完成。
+
+### 3. 会话续期与无感轮换 `SESSION_SECRET`
+
+会话 Cookie 与媒体令牌均通过 HMAC 签名，会话本身以**自包含签名 Cookie**（`rm_sid`）保存，不依赖进程内存，因此改环境变量触发容器重建不会踢下线；并支持**滑动续期 + 过期宽限**：
+
+- 仅在 Cookie 剩余有效期不足 6 小时、已过期或由旧密钥签发时才重签并顺延 12 小时（最长不超过 7 天绝对上限）；播放期间大量音频 Range 请求不会每次都下发 `Set-Cookie`；
+- Cookie 过期后 24 小时内仍可凭原 Cookie 无缝续期，保留 `sid` 与解锁状态；页面里先前下发的歌曲媒体地址不会因 `exp` 早于当前时间而失效，因此长时间听歌后切换下一首不会断流；
+- 自首次签发起最长 7 天（`SESSION_MAX_LIFETIME`），到达上限后需重新获取会话。
+
+配合 `SESSION_SECRET_PREVIOUS` 可让旧页面与正在播放的音频链接在密钥轮换期间继续通过验签：
+
+1. 在 1Panel 将旧密钥填入 `SESSION_SECRET_PREVIOUS`，将新随机密钥填入 `SESSION_SECRET`，确认并重启容器（含 `$` 的密钥仍需写 `$$`）；
+2. 此时旧会话与旧媒体链接仍有效，并在下一次请求时自动用新密钥重签 Cookie；新访问的用户直接拿到新密钥签发的 Cookie 与媒体链接；
+3. 等待 48 小时（12 小时会话有效期 + 24 小时宽限期）后清空 `SESSION_SECRET_PREVIOUS` 并重启，旧密钥签发的令牌彻底失效，轮换完成。
+
+> 过渡期内旧密钥仍可被接受，这是「不踢人」的代价：**如果怀疑密钥已泄露，请跳过 `SESSION_SECRET_PREVIOUS` 直接更换 `SESSION_SECRET` 强制刷新**。若日后还要轮换 `VAULT_SALT`，它同样参与媒体令牌 HMAC，需要一并按密钥环处理（或将其从令牌公式中移除）。
 
 生成一个随机盐值：
 
@@ -120,7 +137,7 @@ docker exec Revelation-Music printenv LEVEL_1_PASSWORD_HASH
 - **直接写项目 `.env` 文件**（dotenv 解析，不经过 Compose 插值）：用**单个** `$`，即 `$scrypt$<salt>$<hex>`，**不要** doubling；
 - **1Panel 环境变量 / docker-compose.yml**（经过 Compose 插值）：用**双** `$$`，即 `$$scrypt$$<salt>$$<hex>`；如果 `VAULT_SALT`、`SESSION_SECRET` 等值里含有 `$`，同样需要把每个 `$` 写成 `$$`。
 
-另外，如果 Windows PowerShell 执行上面 `node -e '...require("crypto")...'` 报错 `ERR_INVALID_ARG_TYPE`（PowerShell 会吞掉内层双引号，使 `require(crypto)` 变成 Node 的全局 `crypto` 对象），请改用 Bash / WSL 执行，或把命令保存成 `.js` 文件后运行 `node gen_hash.js 你的密码`。修改环境变量后容器会重建，已解锁的管理员状态和会话会清空，刷新页面重新输入密码即可。
+另外，如果 Windows PowerShell 执行上面 `node -e '...require("crypto")...'` 报错 `ERR_INVALID_ARG_TYPE`（PowerShell 会吞掉内层双引号，使 `require(crypto)` 变成 Node 的全局 `crypto` 对象），请改用 Bash / WSL 执行，或把命令保存成 `.js` 文件后运行 `node gen_hash.js 你的密码`。修改 `VAULT_SALT` 或密码哈希后容器会重建，需要刷新页面并重新输入管理员密码；仅轮换 `SESSION_SECRET` 可按上方「无感轮换」保持在线。
 
 **从在线 scrypt 网站生成也可以（服务端已做多格式兼容）**：
 
@@ -342,11 +359,11 @@ Revelation-Music-Player/
 ## ⚙️ 实现说明
 
 1. 生产环境不使用 `npm run dev`：Vite HMR WebSocket 在移动端断开会触发整页刷新，改由 `server/index.js` 托管静态产物；
-2. 媒体地址中的 `index` 是曲库原始下标，`exp` 与会话有效期一致，令牌由 `SESSION_SECRET` 与 `VAULT_SALT` 经 HMAC 派生，解锁 / 锁定不会改变当前歌曲的媒体地址；
+2. 媒体地址中的 `index` 是曲库原始下标，`exp` 与会话有效期一致，令牌由 `SESSION_SECRET` 与 `VAULT_SALT` 经 HMAC 派生（验签走密钥环），解锁 / 锁定不会改变当前歌曲的媒体地址；
 3. `/api/media` 按 `PROXY_FIELDS` 决定代理哪些字段，音频与歌词默认代理，封面可设为 CDN 直连；媒体响应统一 `private, no-store`，直接地址栏打开会被拒绝；
 4. 封面与歌词在服务端有短期内存缓存，音频 Range 请求不缓存；
 5. 音质解析优先采用 MP3 / FLAC / WAV 帧头码率，避免未缓冲完成时浏览器估算时长导致码率剧烈波动；
-6. 会话状态与解锁状态保存在服务端内存中，重建容器后全部清空，需要刷新页面并重新输入管理员密码。
+6. 会话状态与解锁状态保存在自包含的签名 Cookie 中，重建容器后不会清空；支持滑动续期与过期宽限，长时间听歌切换下一首不会因会话过期失败；登出仅清除解锁权限并保留同一会话与媒体令牌有效期，以保证重新锁定时正在播放的音频不被重载；由于无状态，旧 Cookie 在其宽限期内仍有效。
 
 ## 📄 开源许可证
 
